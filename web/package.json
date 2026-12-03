@@ -11,9 +11,9 @@
     "test:watch": "NODE_ENV=test vitest"
   },
   "dependencies": {
-    "@blocknote/core": "^0.29.1",
-    "@blocknote/mantine": "^0.29.1",
-    "@blocknote/react": "^0.29.1",
+    "@blocknote/core": "^0.57.0",
+    "@blocknote/mantine": "^0.57.0",
+    "@blocknote/react": "^0.57.0",
     "@clerk/clerk-react": "^5.61.6",
     "clsx": "^2.1.0",
     "lucide-react": "^0.428.0",
