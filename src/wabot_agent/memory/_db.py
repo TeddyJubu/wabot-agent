@@ -15,6 +15,10 @@ def get_thread_connection(path: Path, lock: threading.RLock) -> sqlite3.Connecti
     conn = getattr(_thread_local, "conn", None)
     conn_path = getattr(_thread_local, "path", None)
     if conn is None or conn_path != path:
+        if conn is not None:
+            conn.close()
+            _thread_local.conn = None
+            _thread_local.path = None
         conn = sqlite3.connect(path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("pragma synchronous=NORMAL")
