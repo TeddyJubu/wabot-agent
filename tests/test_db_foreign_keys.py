@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -48,6 +49,21 @@ def test_get_thread_connection_enables_foreign_keys(tmp_path: Path) -> None:
     conn = get_thread_connection(tmp_path / "fk.db", threading.RLock())
     fk_state = conn.execute("pragma foreign_keys").fetchone()[0]
     assert fk_state == 1, "PRAGMA foreign_keys should be ON on every new connection"
+
+
+def test_get_thread_connection_closes_old_connection_on_path_change(tmp_path: Path) -> None:
+    lock = threading.RLock()
+    first_path = tmp_path / "first.db"
+    second_path = tmp_path / "second.db"
+    with closing(get_thread_connection(first_path, lock)) as first:
+        assert get_thread_connection(first_path, lock) is first
+
+        second = get_thread_connection(second_path, lock)
+
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            first.execute("select 1")
+        assert second.execute("pragma foreign_keys").fetchone()[0] == 1
+        assert get_thread_connection(second_path, lock) is second
 
 
 def test_on_delete_cascade_actually_fires(tmp_path: Path) -> None:
