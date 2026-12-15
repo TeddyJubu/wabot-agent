@@ -22,16 +22,16 @@ jobs:
         env:
           COPILOT_TOKEN: ${{ secrets.COPILOT_TOKEN }}
         run: |
-          mkdir -p "$HOME/.config/litellm/github_copilot"
-          printf '%s' "$COPILOT_TOKEN" > "$HOME/.config/litellm/github_copilot/access-token"
-          chmod 600 "$HOME/.config/litellm/github_copilot/access-token"
+          mkdir -p "$GITHUB_WORKSPACE/.copilot-token"
+          printf '%s' "$COPILOT_TOKEN" > "$GITHUB_WORKSPACE/.copilot-token/access-token"
+          chmod 644 "$GITHUB_WORKSPACE/.copilot-token/access-token"
 
       - name: PR Agent action step
         id: pragent
         uses: the-pr-agent/pr-agent@main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_COPILOT_TOKEN_DIR: /github/home/.config/litellm/github_copilot
+          GITHUB_COPILOT_TOKEN_DIR: /github/workspace/.copilot-token
           CONFIG.MODEL: github_copilot/gpt-4.1
           CONFIG.FALLBACK_MODELS: '["github_copilot/gpt-4o"]'
           CONFIG.CUSTOM_MODEL_MAX_TOKENS: '128000'
