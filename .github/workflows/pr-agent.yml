@@ -1,0 +1,37 @@
+name: PR Agent
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+  issue_comment:
+    types: [created, edited]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  pr_agent_job:
+    if: >-
+      ${{ github.event.sender.type != 'Bot' &&
+          (github.event_name == 'pull_request' || github.event.issue.pull_request) }}
+    runs-on: ubuntu-latest
+    name: PR Agent
+    steps:
+      - name: Seed Copilot subscription token for LiteLLM
+        env:
+          COPILOT_TOKEN: ${{ secrets.COPILOT_TOKEN }}
+        run: |
+          mkdir -p "$HOME/.config/litellm/github_copilot"
+          printf '%s' "$COPILOT_TOKEN" > "$HOME/.config/litellm/github_copilot/access-token"
+          chmod 600 "$HOME/.config/litellm/github_copilot/access-token"
+
+      - name: PR Agent action step
+        id: pragent
+        uses: the-pr-agent/pr-agent@main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_COPILOT_TOKEN_DIR: /github/home/.config/litellm/github_copilot
+          CONFIG.MODEL: github_copilot/gpt-4.1
+          CONFIG.FALLBACK_MODELS: '["github_copilot/gpt-4o"]'
+          CONFIG.CUSTOM_MODEL_MAX_TOKENS: '128000'
