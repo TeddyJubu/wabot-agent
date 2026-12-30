@@ -1,0 +1,35 @@
+namespace wabot
+
+pub fn query(statement: str) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let path = env("WABOT_AGENT_DB_PATH", "data/blood.sqlite3")
+    pipe("sqlite3", ["-batch", "-bail", "-noheader", "-cmd", ".timeout 2500", "--", path], statement)?
+}
+
+pub fn initialize() needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = env("WABOT_AGENT_DB_PATH", "data/blood.sqlite3")
+    let parent = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    let schema = std.sys.Fs.read_text("schema.sql")?
+    let _ = query(schema)?
+}
+
+pub fn sql(text: str) -> str {
+    let hex = std.enc.hex_str(text)
+    "CAST(X'$hex' AS TEXT)"
+}
+
+pub fn query_json(statement: str) -> std.json.Value needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    std.json.Value.parse(query(statement)?.trim())?
+}
+
+pub fn rows(statement: str) -> std.json.Value needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    query_json("SELECT json_group_array(json(data)) FROM ($statement);")?
+}
+
+pub fn read_record(kind: str, id: str) -> std.json.Value needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    query_json("SELECT coalesce((SELECT data FROM records WHERE kind=${sql(kind)} AND id=${sql(id)}),'null');")?
+}
+
+pub fn save_record(kind: str, id: str, value: std.json.Value) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let _ = query("INSERT INTO records(kind,id,data) VALUES(${sql(kind)},${sql(id)},${sql(value.encode())}) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data, updated_at=unixepoch();")?
+}

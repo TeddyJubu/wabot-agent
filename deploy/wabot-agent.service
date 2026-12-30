@@ -1,0 +1,22 @@
+[Unit]
+Description=Wabot Studio
+After=network.target
+
+[Service]
+Type=simple
+User=wabotagent
+Group=wabotagent
+WorkingDirectory=/opt/wabot-agent
+EnvironmentFile=/opt/wabot-agent/.env
+ExecStart=/opt/wabot-agent/wabot
+Restart=on-failure
+UMask=0077
+StateDirectory=wabot-agent
+ReadWritePaths=/var/lib/wabot-agent
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

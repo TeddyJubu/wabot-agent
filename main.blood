@@ -1,0 +1,15 @@
+namespace wabot
+
+pub fn main() fails { std.sys.IoError, std.Malformed, http.RouteConflict } {
+    provide { std.sys.Host, Site } {
+        initialize()?
+        let port = std.num.parse_u64(env("WABOT_AGENT_PORT", "8787")) ?? 8787
+        if port == 0 || port > 65535 { fail std.sys.io(.Invalid, "WABOT_AGENT_PORT") }
+        std.sys.Stdio.eprintln("Wabot listening on http://127.0.0.1:$port")
+        http.serve_with(port.to_u16(), http.ServeOptions { tick_ms: .Some(2000) }, { _ =>
+            tick_reminders() ?? ()
+            tick_research() ?? ()
+            .Continue
+        })?
+    }
+}

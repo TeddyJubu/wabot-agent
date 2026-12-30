@@ -1,0 +1,61 @@
+namespace wabot
+
+pub fn env(key: str, fallback: str = "") -> str needs { std.sys.Env } {
+    std.sys.Env.var(key) ?? fallback.clone()
+}
+
+pub fn str_field(value: std.json.Value, key: str) -> str {
+    if value.get_view(key) is .Some(field) { return field.as_str() ?? "" }
+    ""
+}
+
+pub fn field(value: std.json.Value, key: str) -> std.json.Value {
+    if value.get_view(key) is .Some(found) { return found.to_owned() }
+    .Null
+}
+
+pub fn flag(value: std.json.Value, key: str) -> bool {
+    if value.get_view(key) is .Some(found) { return found.as_bool() ?? false }
+    false
+}
+
+pub fn obj(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    .Object { keys: keys.items.clone(), values: values.items.clone() }
+}
+
+pub fn j(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+pub fn err(message: str) -> std.json.Value {
+    obj(["error"], [j(message)])
+}
+
+pub fn pipe(program: str, args: Vec<str>, input: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 30_000_000_000
+    let child = std.sys.spawn_stdin(cmd)?
+    try {
+        child.write_all(input)?
+    } catch {
+        error => {
+            child.abort()
+            fail error
+        }
+    }
+    let result = child.close()?
+    if result.status != (.Code { code: 0 }) {
+        fail std.sys.io(.Invalid, program)
+    }
+    result.stdout
+}
+
+pub fn adapter(operation: str, input: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let output = pipe("node", ["integrations/adapter.mjs", operation.clone()], input.encode()) ?? ""
+    std.json.Value.parse(output) ?? err("The OpenUI adapter is unavailable.")
+}
+
+pub fn remote(method: str, url: str, token: str, body: std.json.Value = .Null) -> std.json.Value needs { std.sys.Process } {
+    adapter("request", obj(["method", "url", "token", "body"], [j(method), j(url), j(token), body.clone()]))
+}

@@ -1,0 +1,231 @@
+namespace wabot
+
+priv fn api_result(value: std.json.Value) -> http.Response {
+    if !str_field(value, "error").is_empty() { return reply(422, value) }
+    reply(200, value)
+}
+
+pub fn log_event(kind: str, body: std.json.Value) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let _ = query("INSERT INTO events(kind,data) VALUES(${sql(kind)},${sql(body.encode())});")?
+}
+
+priv fn store_inbound(body: std.json.Value) -> bool needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let id = str_field(body, "id")
+    let from = str_field(body, "from")
+    let chat = str_field(body, "chat")
+    if id.trim().is_empty() || from.trim().is_empty() { return false }
+    let target = if chat.is_empty() { from } else { chat }
+    let stored = query("INSERT OR IGNORE INTO inbound(id,chat,body) VALUES(${sql(id)},${sql(target)},${sql(body.encode())}); SELECT changes();")?
+    stored.trim() == "1"
+}
+
+pub fn hook(kind: str, body: std.json.Value) -> http.Response needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    if kind == "inbound" {
+        let id = str_field(body, "id")
+        let from = str_field(body, "from")
+        if id.trim().is_empty() || from.trim().is_empty() { return problem(422, "Missing inbound message ID or sender.") }
+        if !store_inbound(body)? {
+            return reply(200, obj(["accepted", "duplicate"], [.Bool { value: true }, .Bool { value: true }]))
+        }
+        let text = str_field(body, "text")
+        if env("WABOT_AGENT_AUTO_REPLY") == "true" && !flag(body, "is_group") && !text.trim().is_empty() {
+            let session = "whatsapp:$from"
+            let compiled = run_agent(session, text, "")?
+            let message = str_field(compiled, "text")
+            if !message.is_empty() && str_field(compiled, "method") == "sendText" {
+                let sent = send_text(from, message)
+                log_event("auto_reply", obj(["message_id", "result"], [j(id), sent]))?
+            }
+        }
+    } else if kind == "history" {
+        let messages = field(body, "messages")
+        if !messages.is_array() { return problem(422, "Expected a history messages array.") }
+        for i in 0..messages.len() {
+            if messages.at_view(i) is .Some(message) { let _ = store_inbound(message)? }
+        }
+    } else if kind != "receipt" && kind != "presence" && kind != "history-sync" {
+        return problem(404, "Unknown webhook.")
+    }
+    log_event(kind, obj(["id", "chat"], [j(str_field(body, "id")), j(str_field(body, "chat"))]))?
+    reply(200, obj(["accepted"], [.Bool { value: true }]))
+}
+
+pub fn run_chat(body: std.json.Value) -> http.Response needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let prompt = str_field(body, "prompt").trim()
+    let role = str_field(body, "role")
+    if prompt.is_empty() || prompt.len() > 16000 { return problem(422, "Enter a prompt under 16 KB.") }
+    api_result(run_agent("operator", prompt, role)?)
+}
+
+pub fn record_route(req: http.Request, body: std.json.Value) -> http.Response needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let kind = req.param(0) ?? ""
+    if !listed("agents,knowledge,skills,tools,outbound", kind) { return problem(404, "Unknown collection.") }
+    if req.method() == .Get {
+        let records = rows("SELECT json_object('id',id,'value',json(data),'updated_at',updated_at) AS data FROM records WHERE kind=${sql(kind)} ORDER BY updated_at DESC,id LIMIT 100")?
+        return reply(200, records)
+    }
+    let id = req.param(1) ?? ""
+    if id.is_empty() || id.len() > 120 { return problem(422, "Invalid record ID.") }
+    if req.method() == .Delete {
+        let _ = query("DELETE FROM records WHERE kind=${sql(kind)} AND id=${sql(id)};")?
+        return reply(200, .Null)
+    }
+    if !body.is_object() { return problem(422, "Expected an object.") }
+    save_record(kind, id, body)?
+    reply(200, body)
+}
+
+pub fn activity(kind: str) -> http.Response needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    if kind == "inbox" {
+        return reply(200, rows("SELECT body AS data FROM inbound ORDER BY rowid DESC LIMIT 50")?)
+    }
+    if kind == "events" {
+        return reply(200, rows("SELECT json_object('id',id,'kind',kind,'created_at',created_at,'data',json(data)) AS data FROM events ORDER BY id DESC LIMIT 50")?)
+    }
+    if kind == "runs" {
+        return reply(200, rows("SELECT json_object('id',id,'session',session,'prompt',prompt,'source',source,'component',kind,'input_tokens',input_tokens,'output_tokens',output_tokens,'created_at',created_at) AS data FROM turns ORDER BY id DESC LIMIT 50")?)
+    }
+    if kind == "metrics" {
+        return reply(200, query_json("SELECT json_object('runs', (SELECT count(*) FROM turns), 'inbox', (SELECT count(*) FROM inbound), 'input_tokens', (SELECT coalesce(sum(input_tokens),0) FROM turns), 'output_tokens', (SELECT coalesce(sum(output_tokens),0) FROM turns));")?)
+    }
+    problem(404, "Unknown activity view.")
+}
+
+pub fn send_document(body: std.json.Value) -> http.Response needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let source = str_field(body, "source")
+    let to = str_field(body, "to")
+    let compiled = adapter("compile", obj(["source"], [j(source)]))
+    let error = str_field(compiled, "error")
+    if !error.is_empty() { return problem(422, error) }
+    if str_field(compiled, "method") != "sendText" { return problem(422, "This wabot transport supports text and receipt sends. Use the dashboard for the interactive preview.") }
+    let result = send_text(to, str_field(compiled, "text"))
+    log_event("send", obj(["to", "ok", "dry_run"], [j(to), field(result, "ok"), field(result, "dry_run")]))?
+    api_result(result)
+}
+
+pub fn reminder_route(req: http.Request, body: std.json.Value) -> http.Response needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    if req.method() == .Get {
+        return reply(200, rows("SELECT json_object('id',id,'recipient',recipient,'message',message,'due_at',due_at,'status',status) AS data FROM reminders ORDER BY id DESC LIMIT 100")?)
+    }
+    if req.method() == .Delete {
+        let id = std.num.parse_u64(req.param(0) ?? "") ?? 0
+        let changed = query("UPDATE reminders SET status='cancelled' WHERE id=$id AND status='pending'; SELECT changes();")?
+        if changed.trim() != "1" { return problem(409, "The reminder is no longer pending.") }
+        return reply(200, .Null)
+    }
+    let target = str_field(body, "recipient")
+    let message = str_field(body, "message").trim()
+    let due = field(body, "due_at").as_u64() ?? 0
+    if !recipient_valid(target) || message.is_empty() || message.len() > 12000 || due == 0 || due > 253402300799 {
+        return problem(422, "Provide a recipient, message, and due date.")
+    }
+    let id = query_json("INSERT INTO reminders(recipient,message,due_at) VALUES(${sql(target)},${sql(message)},$due) RETURNING id;")?
+    reply(201, obj(["id"], [id]))
+}
+
+pub fn tick_reminders() needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let due = query("UPDATE reminders SET status='sending' WHERE id=(SELECT id FROM reminders WHERE status='pending' AND due_at<=unixepoch() ORDER BY due_at,id LIMIT 1) RETURNING json_object('id',id,'recipient',recipient,'message',message);")?
+    if due.trim().is_empty() { return }
+    let item = std.json.Value.parse(due.trim())?
+    let id = field(item, "id").as_u64() ?? 0
+    let result = send_text(str_field(item, "recipient"), str_field(item, "message"))
+    let status = if flag(result, "dry_run") { "dry_run" } else if flag(result, "ok") { "sent" } else { "failed" }
+    let _ = query("UPDATE reminders SET status='$status' WHERE id=$id AND status='sending';")?
+}
+
+pub fn groups(req: http.Request, body: std.json.Value) -> http.Response needs { std.sys.Env, std.sys.Process } {
+    let id = req.param(0) ?? ""
+    let action = req.param(1) ?? ""
+    let method = req.method()
+    let path = "/groups"
+    if id == "join" && method == .Post && action.is_empty() {
+        path.push("/join")
+    } else if !id.is_empty() {
+        if !recipient_valid(id) || !id.ends_with("@g.us") { return problem(422, "Invalid WhatsApp group JID.") }
+        path.push("/$id")
+        if !action.is_empty() {
+            if !listed("participants,leave,invite,picture", action) { return problem(404, "Unknown group action.") }
+            path.push("/$action")
+        }
+    }
+    let verb = match method {
+        .Get => "GET",
+        .Post => "POST",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        _ => return problem(405, "Unsupported group operation."),
+    }
+    if method != .Get && env("WABOT_AGENT_SEND_POLICY", "dry_run") == "dry_run" {
+        return reply(200, obj(["dry_run"], [.Bool { value: true }]))
+    }
+    let result = transport(verb, path, body)
+    if !flag(result, "ok") { return problem(502, "wabot could not complete the group operation.") }
+    reply(200, field(result, "data"))
+}
+
+pub fn whatsapp_operation(operation: str, body: std.json.Value) -> http.Response needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let chat = str_field(body, "chat")
+    if operation == "contacts" {
+        if !field(body, "phones").is_array() { return problem(422, "Provide phone numbers as an array.") }
+        let result = transport("POST", "/contacts/lookup", body)
+        if !flag(result, "ok") { return problem(502, "Contact lookup failed.") }
+        return reply(200, field(result, "data"))
+    }
+    if !recipient_valid(chat) { return problem(422, "Provide a valid chat JID.") }
+    if operation == "profile" {
+        let result = transport("GET", "/users/$chat")
+        if !flag(result, "ok") { return problem(502, "User profile is unavailable.") }
+        return reply(200, field(result, "data"))
+    }
+    let (method, path) = match operation {
+        "react" => ("POST", "/messages/react"),
+        "edit" => ("PATCH", "/messages/edit"),
+        "read" => ("POST", "/chats/read"),
+        "typing" => ("POST", "/presence/typing"),
+        "mute" | "archive" | "pin" => ("POST", "/chats/$chat/$operation"),
+        "revoke" => {
+            let id = str_field(body, "message_id")
+            if id.is_empty() || id.len() > 200 { return problem(422, "Provide a message ID.") }
+            let escaped = ""
+            std.url.encode_component(mut escaped, id)
+            ("DELETE", "/messages/$escaped?chat=$chat")
+        },
+        _ => return problem(404, "Unknown WhatsApp operation."),
+    }
+    let policy = send_policy()
+    if policy.mode == "dry_run" { return reply(200, obj(["dry_run"], [.Bool { value: true }])) }
+    if !allowed_send(policy, chat) { return problem(403, "Chat is blocked by the configured send policy.") }
+    let payload: std.json.Value = if operation == "typing" {
+        obj(["to", "state"], [j(chat), j(str_field(body, "state"))])
+    } else if operation == "revoke" { .Null } else { body.clone() }
+    let result = transport(method, path, payload)
+    log_event(operation, obj(["chat", "ok"], [j(chat), field(result, "ok")]))?
+    if !flag(result, "ok") { return problem(502, "wabot rejected the WhatsApp operation.") }
+    reply(200, field(result, "data"))
+}
+
+pub fn send_media(body: std.json.Value) -> http.Response needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let kind = str_field(body, "kind")
+    let recipient = str_field(body, "to")
+    let file = str_field(body, "file")
+    let filename = str_field(body, "filename")
+    let mime = str_field(body, "mime")
+    let caption = str_field(body, "caption")
+    if !recipient_valid(recipient) { return problem(422, "Provide a valid WhatsApp recipient.") }
+    if !listed("image,document,audio,video", kind) { return problem(422, "Choose an attachment type.") }
+    if file.is_empty() || file.len() > 960000 || caption.len() > 4096 || filename.len() > 255 || mime.len() > 120 {
+        return problem(422, "Provide an attachment of up to 720 KB.")
+    }
+    let policy = send_policy()
+    if policy.mode == "dry_run" {
+        log_event("media", obj(["to", "dry_run"], [j(recipient), .Bool { value: true }]))?
+        return reply(200, obj(["dry_run"], [.Bool { value: true }]))
+    }
+    if !allowed_send(policy, recipient) { return problem(403, "Recipient is blocked by the configured send policy.") }
+    let path = if kind == "image" { "/send-image" } else { "/send-media" }
+    let payload = obj(["to", "file", "filename", "mime", "caption", "kind"], [j(recipient), j(file), j(filename), j(mime), j(caption), j(kind)])
+    let result = transport("POST", path, payload, true)
+    log_event("media", obj(["to", "ok"], [j(recipient), field(result, "ok")]))?
+    if !flag(result, "ok") { return problem(502, "wabot could not send the attachment.") }
+    reply(200, field(result, "data"))
+}

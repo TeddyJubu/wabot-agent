@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#172720">
+  <title>Wabot Studio</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <aside class="rail">
+    <a class="brand" href="/" aria-label="Wabot Studio home"><span class="mark">w</span><span>Wabot <small>Studio</small></span></a>
+    <nav aria-label="Workspace">
+      <button data-view="studio" aria-current="page"><span aria-hidden="true">✦</span> Studio</button>
+      <button data-view="activity"><span aria-hidden="true">≋</span> Activity</button>
+      <button data-view="knowledge"><span aria-hidden="true">▤</span> Knowledge</button>
+      <button data-view="agents"><span aria-hidden="true">◇</span> Agents</button>
+      <button data-view="research"><span aria-hidden="true">⌕</span> Research</button>
+      <button data-view="reminders"><span aria-hidden="true">◷</span> Reminders</button>
+      <button data-view="groups"><span aria-hidden="true">◎</span> Groups</button>
+      <button data-view="operator"><span aria-hidden="true">⌁</span> WhatsApp tools</button>
+      <button data-view="pair"><span aria-hidden="true">⌗</span> Pair device</button>
+    </nav>
+    <div class="rail-bottom"><span id="policy-label">Checking workspace…</span><button id="logout" hidden>Sign out</button></div>
+  </aside>
+  <main>
+    <header class="topline"><span>Workspace <span class="slash">/</span> <strong id="crumb">Studio</strong></span><span class="status" id="status">Connecting</span></header>
+    <section id="workspace">
+      <div id="studio" class="view">
+        <div class="intro">
+          <h1>Message studio<span>.</span></h1>
+          <p>Generate interactive WhatsApp layouts from a prompt.</p>
+        </div>
+        <div class="studio-layout">
+          <section class="canvas" aria-labelledby="composer-title">
+            <div class="section-title"><h2 id="composer-title">Compose</h2><span>OpenUI</span></div>
+            <div id="conversation" aria-live="polite">
+              <div class="welcome"><span aria-hidden="true" class="spark">✳</span><h3>What are you sending?</h3><div class="suggestions" id="starter-prompts">
+                <button data-prompt="Create a short customer feedback survey">Feedback survey <span>↗</span></button>
+                <button data-prompt="Show a sample booking appointment card">Booking card <span>↗</span></button>
+                <button data-prompt="Make a service menu with a list of choices">Service menu <span>↗</span></button>
+                <button data-prompt="Create a sample receipt">Receipt <span>↗</span></button>
+              </div></div>
+            </div>
+            <form id="composer">
+              <label class="sr-only" for="prompt">Message prompt</label>
+              <textarea id="prompt" name="prompt" rows="2" placeholder="Describe the message you want to generate…" required maxlength="3500"></textarea>
+              <div class="composer-controls"><div class="composer-options"><label>Agent <select id="role"><option value="">Default</option></select></label><label class="sr-only" for="starter-picker">Prompt templates</label><select id="starter-picker"><option value="">Templates</option></select></div><button class="primary" type="submit">Generate <span aria-hidden="true">↗</span></button></div>
+            </form>
+          </section>
+          <section class="preview canvas" aria-labelledby="preview-title">
+            <div class="section-title"><h2 id="preview-title">Message preview</h2><button id="source-toggle" type="button" disabled>View source</button></div>
+            <div id="message-stage"><div class="empty-message"><span aria-hidden="true">▱</span><p>Your generated message will appear here.</p></div></div>
+            <form id="send" hidden>
+              <label for="recipient">WhatsApp recipient</label>
+              <small id="send-format" class="studio-reference" hidden>Sent as a text summary.</small>
+              <div class="inline"><input id="recipient" name="recipient" placeholder="number@s.whatsapp.net" required><button class="primary">Submit</button></div>
+            </form>
+          </section>
+        </div>
+      </div>
+      <section id="detail" class="view" hidden></section>
+    </section>
+    <p id="notice" role="status" hidden></p>
+  </main>
+  <dialog id="login">
+    <form id="login-form"><h2>Operator sign-in</h2><label>Operator password or token <input name="secret" type="password" autocomplete="current-password" required></label><p id="login-error" role="alert"></p><button class="primary">Sign in</button></form>
+  </dialog>
+</body>
+</html>
