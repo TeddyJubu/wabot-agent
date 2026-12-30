@@ -1,0 +1,39 @@
+namespace wabot
+
+pub fn research_route(req: http.Request, body: std.json.Value) -> http.Response needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let endpoint = env("WABOT_AGENT_WEB_AGENT_URL")
+    if req.method() == .Get {
+        if req.param(0) is .Some(raw_id) {
+            let id = std.num.parse_u64(raw_id) ?? 0
+            let row = query_json("SELECT coalesce((SELECT json_object('id',id,'prompt',prompt,'status',status,'result',json(result),'created_at',created_at) FROM research_jobs WHERE id=$id),'null');")?
+            if row.is_null() { return problem(404, "Research job was not found.") }
+            return reply(200, row)
+        }
+        let jobs = rows("SELECT json_object('id',id,'prompt',prompt,'status',status,'result',json(CASE WHEN length(result)<=16384 THEN result ELSE '{\"truncated\":true}' END),'created_at',created_at) AS data FROM research_jobs ORDER BY id DESC LIMIT 25")?
+        return reply(200, obj(["configured", "jobs"], [.Bool { value: !endpoint.is_empty() }, jobs]))
+    }
+    if req.method() == .Delete {
+        let id = std.num.parse_u64(req.param(0) ?? "") ?? 0
+        let changed = query("UPDATE research_jobs SET status='cancelled' WHERE id=$id AND status='pending'; SELECT changes();")?
+        if changed.trim() != "1" { return problem(409, "Only pending research jobs can be cancelled.") }
+        return reply(200, .Null)
+    }
+    if endpoint.is_empty() { return problem(503, "Configure the web research service first.") }
+    let prompt = str_field(body, "prompt").trim()
+    if prompt.is_empty() || prompt.len() > 8000 { return problem(422, "Enter a research question under 8 KB.") }
+    let id = query_json("INSERT INTO research_jobs(prompt) VALUES(${sql(prompt)}) RETURNING id;")?
+    reply(201, obj(["id"], [id]))
+}
+
+pub fn tick_research() needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let endpoint = env("WABOT_AGENT_WEB_AGENT_URL")
+    if endpoint.is_empty() { return }
+    let queued = query("UPDATE research_jobs SET status='running' WHERE id=(SELECT id FROM research_jobs WHERE status='pending' ORDER BY id LIMIT 1) RETURNING json_object('id',id,'prompt',prompt);")?
+    if queued.trim().is_empty() { return }
+    let job = std.json.Value.parse(queued.trim())?
+    let id = field(job, "id").as_u64() ?? 0
+    let result = remote("POST", "$endpoint/v1/run", env("WABOT_AGENT_WEB_AGENT_TOKEN"), obj(["prompt", "format", "stream"], [field(job, "prompt"), j("markdown"), .Bool { value: false }]))
+    let status = if flag(result, "ok") { "complete" } else { "failed" }
+    let data = if flag(result, "ok") { field(result, "data") } else { err("Research provider request failed.") }
+    let _ = query("UPDATE research_jobs SET status='$status',result=${sql(data.encode())} WHERE id=$id;")?
+}

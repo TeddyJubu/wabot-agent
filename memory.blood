@@ -1,0 +1,28 @@
+namespace wabot
+
+pub fn contact_facts(contact: str) -> std.json.Value needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let kind = "contact:$contact"
+    rows("SELECT json_object('key',id,'value',json_extract(data,'$.value')) AS data FROM records WHERE kind=${sql(kind)} ORDER BY updated_at DESC,id LIMIT 30")?
+}
+
+pub fn memory_route(req: http.Request, body: std.json.Value) -> http.Response needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let contact = req.param(0) ?? ""
+    if !recipient_valid(contact) || contact.ends_with("@g.us") { return problem(422, "Provide an individual contact JID.") }
+    if req.method() == .Get { return reply(200, contact_facts(contact)?) }
+    let kind = "contact:$contact"
+    let key = if req.method() == .Put { str_field(body, "key") } else {
+        let decoded = ""
+        std.url.decode_segment(req.param(1) ?? "", mut decoded) ?? ()
+        decoded
+    }
+    if key.trim().is_empty() || key.len() > 100 { return problem(422, "Provide a fact key under 100 bytes.") }
+    if req.method() == .Delete {
+        let _ = query("DELETE FROM records WHERE kind=${sql(kind)} AND id=${sql(key)};")?
+        return reply(200, .Null)
+    }
+    let value = str_field(body, "value").trim()
+    if value.is_empty() || value.len() > 1500 { return problem(422, "Provide a fact value under 1500 bytes.") }
+    let record = obj(["key", "value"], [j(key), j(value)])
+    save_record(kind, key, record)?
+    reply(200, record)
+}

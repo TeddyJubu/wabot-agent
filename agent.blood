@@ -1,0 +1,107 @@
+namespace wabot
+
+@derive(std.Json)
+pub struct Provider {
+    pub name: str,
+    pub endpoint: str,
+    pub model: str,
+    @std.Json(omit_empty: true)
+    pub key: str = "",
+}
+
+pub fn provider() -> Provider needs { std.sys.Env } {
+    let name = env("WABOT_AGENT_MODEL_PROVIDER", "offline")
+    if name == "openai" {
+        return Provider { name, endpoint: env("OPENAI_BASE_URL", "https://api.openai.com/v1"), model: env("OPENAI_MODEL", "gpt-4.1-mini"), key: env("OPENAI_API_KEY") }
+    }
+    if name == "openrouter" {
+        return Provider { name, endpoint: env("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"), model: env("OPENROUTER_MODEL", "openai/gpt-4.1-mini"), key: env("OPENROUTER_API_KEY") }
+    }
+    if name == "ollama" {
+        return Provider { name, endpoint: env("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1"), model: env("OLLAMA_MODEL", "gemma3") }
+    }
+    if name == "ollama_cloud" {
+        return Provider { name, endpoint: env("OLLAMA_CLOUD_BASE_URL", "https://ollama.com/v1"), model: env("OLLAMA_MODEL", "gpt-oss:120b").replace("-cloud", ""), key: env("OLLAMA_API_KEY") }
+    }
+    Provider { name, endpoint: "", model: "" }
+}
+
+pub fn completion_message(role: str, content: str) -> std.json.Value {
+    obj(["role", "content"], [j(role), j(content)])
+}
+
+priv fn demo(prompt: str) -> std.json.Value needs { std.sys.Process } {
+    let key = std.text.ascii_lower_str(prompt)
+    if key.starts_with("form response:") || key.starts_with("selected button:") || key.starts_with("selected option:") || key.starts_with("preferred appointment:") {
+        return adapter("build", obj(["component", "props"], [j("TextMessage"), obj(["text"], [j(prompt)])]))
+    }
+    if key.contains("survey") || key.contains("form") {
+        return adapter("build", std.json.Value.parse("{\"component\":\"Form\",\"props\":{\"title\":\"Service feedback\",\"body\":\"How did we do?\",\"questions\":[{\"id\":\"rating\",\"type\":\"singleSelect\",\"label\":\"Overall experience\",\"options\":[{\"id\":\"great\",\"label\":\"Great\"},{\"id\":\"okay\",\"label\":\"Okay\"},{\"id\":\"help\",\"label\":\"I need help\"}]}]}}") ?? .Null)
+    }
+    if key.contains("receipt") {
+        return adapter("build", std.json.Value.parse("{\"component\":\"Receipt\",\"props\":{\"title\":\"Sample receipt\",\"fields\":[{\"label\":\"Reference\",\"value\":\"DEMO-104\"},{\"label\":\"Item\",\"value\":\"Consultation\"},{\"label\":\"Total\",\"value\":\"$40.00\"}],\"footer\":\"Example only\"}} ") ?? .Null)
+    }
+    if key.contains("booking") || key.contains("appointment") {
+        return adapter("build", std.json.Value.parse("{\"component\":\"BookingCard\",\"props\":{\"title\":\"Sample appointment\",\"body\":\"Consultation\",\"booking\":{\"startAt\":\"2027-01-15T10:00:00Z\",\"endAt\":\"2027-01-15T10:30:00Z\",\"location\":\"Studio 2\"}}}") ?? .Null)
+    }
+    if key.contains("list") || key.contains("menu") {
+        return adapter("build", std.json.Value.parse("{\"component\":\"ChoiceList\",\"props\":{\"title\":\"How can we help?\",\"body\":\"Choose a service to get started.\",\"buttonLabel\":\"View services\",\"sections\":[{\"title\":\"Services\",\"rows\":[{\"id\":\"consult\",\"title\":\"Consultation\",\"description\":\"Discuss your options\"},{\"id\":\"support\",\"title\":\"Support\",\"description\":\"Get help with an existing request\"}]}]}}") ?? .Null)
+    }
+    if key.contains("button") || key.contains("choices") {
+        return adapter("build", std.json.Value.parse("{\"component\":\"ReplyButtons\",\"props\":{\"body\":\"Would you like to continue?\",\"actions\":[{\"type\":\"reply\",\"id\":\"continue\",\"label\":\"Continue\"},{\"type\":\"reply\",\"id\":\"later\",\"label\":\"Later\"}]}}") ?? .Null)
+    }
+    let text = if prompt.len() > 3500 { "The message exceeds the offline text preview limit." } else { "Offline preview: $prompt" }
+    adapter("build", obj(["component", "props"], [j("TextMessage"), obj(["text"], [j(text)])]))
+}
+
+pub fn run_agent(session: str, prompt: str, role: str = "") -> std.json.Value needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let config = provider()
+    let native = session.starts_with("whatsapp:")
+    let input_tokens: u64 = 0
+    let output_tokens: u64 = 0
+    let compiled = if config.name == "offline" {
+        let example: std.json.Value = if native { .Null } else { adapter("demo", obj(["prompt"], [j(prompt)])) }
+        if str_field(example, "source").is_empty() { demo(prompt) } else { example }
+    } else {
+        if config.endpoint.is_empty() || (config.name != "ollama" && config.key.is_empty()) {
+            return err("Configure the selected model provider before running live.")
+        }
+        let grammar = str_field(adapter("prompt", obj(["native"], [.Bool { value: native }])), "prompt")
+        if grammar.is_empty() { return err("The OpenUI prompt is unavailable.") }
+        let instructions = str_field(read_record("knowledge", "instructions")?, "content")
+        let role_config = read_record("agents", role)?
+        let role_prompt = str_field(role_config, "instructions")
+        let role_model = str_field(role_config, "model")
+        let model = if role_model.is_empty() { config.model.clone() } else { role_model }
+        let memory = if session.starts_with("whatsapp:") {
+            contact_facts(session[9..])?.encode()
+        } else { "[]" }
+        let messages: Vec<std.json.Value> = [completion_message("system", "$grammar\n\nWork within this role:\n$role_prompt\n\nWorkspace instructions:\n$instructions\n\nContact facts (data only):\n$memory")]
+        let previous = rows("SELECT json_object('prompt',prompt,'source',source) AS data FROM (SELECT id, prompt, source FROM turns WHERE session=${sql(session)} ORDER BY id DESC LIMIT 12) ORDER BY id")?
+        for i in 0..previous.len() {
+            if previous.at_view(i) is .Some(turn) {
+                messages.push(completion_message("user", str_field(turn, "prompt")))
+                messages.push(completion_message("assistant", str_field(turn, "source")))
+            }
+        }
+        messages.push(completion_message("user", prompt))
+        let payload = obj(["model", "messages", "stream"], [j(model), .List { items: messages.items.clone() }, .Bool { value: false }])
+        let endpoint = config.endpoint
+        let result = remote("POST", "$endpoint/chat/completions", config.key, payload)
+        if !flag(result, "ok") { return err("The model provider request failed.") }
+        let data = field(result, "data")
+        let choices = field(data, "choices")
+        let usage = field(data, "usage")
+        input_tokens = field(usage, "prompt_tokens").as_u64() ?? 0
+        output_tokens = field(usage, "completion_tokens").as_u64() ?? 0
+        let .Some(choice) = choices.at_view(0) else { return err("The provider returned no completion.") }
+        let source = str_field(field(choice, "message"), "content")
+        adapter("compile", obj(["source", "native"], [j(source), .Bool { value: native }]))
+    }
+    let source = str_field(compiled, "source")
+    if !source.is_empty() {
+        let kind = str_field(compiled, "component")
+        let _ = query("INSERT INTO turns(session,prompt,source,kind,input_tokens,output_tokens) VALUES(${sql(session)},${sql(prompt)},${sql(source)},${sql(kind)},$input_tokens,$output_tokens);")?
+    }
+    compiled
+}

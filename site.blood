@@ -1,0 +1,145 @@
+namespace wabot
+
+priv fn file(path: str, media: str) -> http.Response needs { std.sys.Fs } {
+    let content = std.sys.Fs.read_text(path) ?? return http.Response.status(404)
+    http.Response {
+        status: 200, content_type: media.clone(),
+        headers: "Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self'; base-uri 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\n",
+        body: .Text(content)
+    }
+}
+
+priv fn handle_request(req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
+    let route = match req.route_id {
+        30 | 31 | 32 => 1,
+        33 | 34 => 12,
+        35 | 36 => 15,
+        37 => 16,
+        44 | 45 | 48 => 22,
+        46 | 47 => 23,
+        38 | 39 | 40 | 41 | 42 | 43 => 17,
+        id => id,
+    }
+    if route == 1 { return file("ui/index.html", "text/html; charset=utf-8") }
+    if route == 2 { return reply(200, obj(["ok"], [.Bool { value: true }])) }
+    if route == 3 { return file("ui/app.js", "text/javascript; charset=utf-8") }
+    if route == 4 { return file("ui/style.css", "text/css; charset=utf-8") }
+    if route == 25 { return file("ui/openui.js", "text/javascript; charset=utf-8") }
+    if route == 5 {
+        if !same_secret(env("WABOT_INBOUND_TOKEN"), req.bearer() ?? "") { return problem(401, "Webhook authentication required.") }
+    } else if route != 6 && !operator(req) {
+        return problem(401, "Operator authentication required.")
+    }
+    let bytes = req.body_bytes()
+    if !bytes.is_empty() && !(req.header("Content-Type") ?? "").starts_with("application/json") {
+        return problem(415, "Send the request body as application/json.")
+    }
+    let limit: u64 = if route == 21 { 978000 } else { 262144 }
+    if bytes.len() > limit { return problem(413, "Request body is too large.") }
+    let body: std.json.Value = if bytes.is_empty() { .Null } else {
+        try { std.json.Value.parse_bytes(bytes)? } catch {
+            std.json.Bad { .. } => return problem(422, "Invalid JSON request body."),
+        }
+    }
+    match route {
+        5 => hook(req.param(0) ?? "", body)?,
+        6 => login(body)?,
+        7 => logout(req)?,
+        8 => run_chat(body)?,
+        9 => {
+            let compiled = adapter("compile", body)
+            if !str_field(compiled, "error").is_empty() { return reply(422, compiled) }
+            reply(200, compiled)
+        },
+        10 => {
+            let selection = adapter("selection", body)
+            let prompt = str_field(selection, "text")
+            if prompt.is_empty() { return reply(422, selection) }
+            let generated = run_agent("operator", prompt, "")?
+            if !str_field(generated, "error").is_empty() { return reply(422, generated) }
+            reply(200, generated)
+        },
+        11 => send_document(body)?,
+        12 => record_route(req, body)?,
+        13 => activity(req.param(0) ?? "")?,
+        14 => reply(200, pairing()),
+        15 => reminder_route(req, body)?,
+        16 => {
+            let config = provider()
+            let health = transport("GET", "/health")
+            let mode = env("WABOT_AGENT_SEND_POLICY", "dry_run")
+            reply(200, obj(["provider", "model", "send_policy", "wabot", "authenticated"], [j(config.name), j(config.model), j(mode), field(health, "data"), .Bool { value: true }]))
+        },
+        17 => groups(req, body),
+        19 => activity("runs")?,
+        21 => send_media(body)?,
+        22 => research_route(req, body)?,
+        23 => memory_route(req, body)?,
+        24 => reply(200, adapter("catalog", .Null)),
+        20 => whatsapp_operation(req.param(0) ?? "", body)?,
+        18 => {
+            let data = activity("events")?
+            let .Text(text) = data.body else { return http.Response.status(500) }
+            http.Response { status: 200, content_type: "text/event-stream", headers: "Cache-Control: no-store\r\n", body: .Text("retry: 5000\nevent: snapshot\ndata: $text\n\n") }
+        },
+        _ => http.Response.status(404),
+    }
+}
+
+pub layer Site: http.App needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/login", 30)?
+        b.add(.Get, "/pair", 31)?
+        b.add(.Get, "/knowledge", 32)?
+        b.add(.Get, "/health", 2)?
+        b.add(.Get, "/app.js", 3)?
+        b.add(.Get, "/style.css", 4)?
+        b.add(.Get, "/openui.js", 25)?
+        b.add(.Post, "/whatsapp/{kind}", 5)?
+        b.add(.Post, "/api/auth/login", 6)?
+        b.add(.Post, "/api/auth/logout", 7)?
+        b.add(.Post, "/api/chat", 8)?
+        b.add(.Post, "/api/openui/compile", 9)?
+        b.add(.Get, "/api/openui/catalog", 24)?
+        b.add(.Post, "/api/openui/select", 10)?
+        b.add(.Post, "/api/whatsapp/send", 11)?
+        b.add(.Get, "/api/records/{kind}", 12)?
+        b.add(.Put, "/api/records/{kind}/{id}", 33)?
+        b.add(.Delete, "/api/records/{kind}/{id}", 34)?
+        b.add(.Get, "/api/activity/{kind}", 13)?
+        b.add(.Get, "/api/runs", 19)?
+        b.add(.Get, "/api/whatsapp/pairing", 14)?
+        b.add(.Get, "/api/reminders", 15)?
+        b.add(.Post, "/api/reminders", 35)?
+        b.add(.Delete, "/api/reminders/{id}", 36)?
+        b.add(.Get, "/ready", 16)?
+        b.add(.Get, "/api/settings", 37)?
+        b.add(.Get, "/api/whatsapp/groups", 17)?
+        b.add(.Post, "/api/whatsapp/groups", 38)?
+        b.add(.Get, "/api/whatsapp/groups/{id}", 39)?
+        b.add(.Patch, "/api/whatsapp/groups/{id}", 40)?
+        b.add(.Post, "/api/whatsapp/groups/{id}", 41)?
+        b.add(.Post, "/api/whatsapp/groups/{id}/{action}", 42)?
+        b.add(.Delete, "/api/whatsapp/groups/{id}/{action}", 43)?
+        b.add(.Get, "/api/stream", 18)?
+        b.add(.Get, "/api/memory/{contact}", 23)?
+        b.add(.Put, "/api/memory/{contact}/facts", 46)?
+        b.add(.Delete, "/api/memory/{contact}/facts/{key}", 47)?
+        b.add(.Get, "/api/research", 22)?
+        b.add(.Get, "/api/research/{id}", 48)?
+        b.add(.Post, "/api/research", 44)?
+        b.add(.Delete, "/api/research/{id}", 45)?
+        b.add(.Post, "/api/whatsapp/media", 21)?
+        b.add(.Post, "/api/whatsapp/operation/{name}", 20)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        try { handle_request(req)? } catch {
+            std.sys.IoError { .. } => problem(500, "Storage or filesystem operation failed."),
+            std.json.Bad { .. } => problem(500, "Stored data could not be decoded."),
+            std.os.Errno { .. } => problem(500, "Could not create an operator session."),
+        }
+    }
+}

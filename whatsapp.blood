@@ -1,0 +1,105 @@
+namespace wabot
+
+pub fn transport(method: str, path: str, body: std.json.Value = .Null, upload: bool = false) -> std.json.Value needs { std.sys.Env, std.sys.Process } {
+    let endpoint = env("WABOT_ENDPOINT", "http://127.0.0.1:7777")
+    let prefix = "http://127.0.0.1:"
+    if !endpoint.starts_with(prefix) {
+        return err("WABOT_ENDPOINT must address a loopback port.")
+    }
+    let port = std.num.parse_u64(endpoint[prefix.len()..]) ?? 0
+    if port == 0 || port > 65535 { return err("Invalid wabot port.") }
+    adapter("request", obj(["method", "url", "token", "body", "wabot", "upload"], [j(method), j("$prefix$port$path"), j(env("WABOT_TOKEN")), body.clone(), .Bool { value: true }, .Bool { value: upload }]))
+}
+
+pub fn recipient_valid(to: str) -> bool {
+    let parts = to.split("@")
+    if parts.len() != 2 || parts[0].is_empty() || parts[0].len() > 32 { return false }
+    if parts[1] != "s.whatsapp.net" && parts[1] != "c.us" && parts[1] != "lid" && parts[1] != "g.us" { return false }
+    let user = parts[0]
+    let dash: bool = false
+    for i in 0..user.len() {
+        let byte = user.byte(i)
+        if byte == 45 && parts[1] == "g.us" && !dash && i > 0 && i + 1 < user.len() {
+            dash = true
+        } else if byte < 48 || byte > 57 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn listed(csv: str, id: str) -> bool {
+    for entry in csv.split(",") {
+        if entry.trim() == id { return true }
+    }
+    false
+}
+
+pub struct SendPolicy {
+    pub mode: str,
+    pub owners: str = "",
+    pub recipients: str = "",
+}
+
+pub fn send_policy() -> SendPolicy needs { std.sys.Env } {
+    SendPolicy {
+        mode: env("WABOT_AGENT_SEND_POLICY", "dry_run"),
+        owners: env("WABOT_AGENT_OWNER_NUMBERS"),
+        recipients: env("WABOT_AGENT_ALLOWED_RECIPIENTS"),
+    }
+}
+
+priv fn listed_recipient(csv: str, to: str) -> bool {
+    if listed(csv, to) { return true }
+    let parts = to.split("@")
+    if parts.len() != 2 || (parts[1] != "s.whatsapp.net" && parts[1] != "c.us") { return false }
+    let phone = parts[0]
+    listed(csv, phone) || listed(csv, "+$phone") || listed(csv, "$phone@s.whatsapp.net") || listed(csv, "$phone@c.us")
+}
+
+pub fn allowed_send(policy: SendPolicy, to: str) -> bool {
+    if !recipient_valid(to) { return false }
+    match policy.mode {
+        "allow_all" => true,
+        "owner" => listed_recipient(policy.owners, to),
+        "allowlist" => listed_recipient(policy.owners, to) || listed_recipient(policy.recipients, to),
+        _ => false,
+    }
+}
+
+pub fn send_text(to: str, text: str) -> std.json.Value needs { std.sys.Env, std.sys.Process } {
+    if !recipient_valid(to) || text.trim().is_empty() || text.len() > 16000 {
+        return err("Provide a valid WhatsApp JID and a nonempty message.")
+    }
+    let policy = send_policy()
+    if policy.mode == "dry_run" {
+        return obj(["ok", "dry_run"], [.Bool { value: true }, .Bool { value: true }])
+    }
+    if !allowed_send(policy, to) {
+        return err("Recipient is blocked by the configured send policy.")
+    }
+    transport("POST", "/send", obj(["to", "text"], [j(to), j(text)]))
+}
+
+pub fn pairing() -> std.json.Value needs { std.sys.Env, std.sys.Process } {
+    let result = transport("GET", "/pairing/qr")
+    if !flag(result, "ok") { return err("The wabot pairing endpoint is unavailable.") }
+    let data = field(result, "data")
+    let qr = str_field(data, "qr")
+    let image = if qr.is_empty() { "" } else { str_field(adapter("qr", obj(["qr"], [j(qr)])), "image") }
+    obj(["status", "image"], [data, j(image)])
+}
+
+test "send policy checks recipient scope and rejects unknown policies" {
+    assert recipient_valid("12345@lid")
+    assert !recipient_valid("12345@lid?extra")
+    assert recipient_valid("123-456@g.us")
+    assert !recipient_valid("123-456@lid")
+    assert allowed_send(SendPolicy { mode: "owner", owners: "+12345" }, "12345@s.whatsapp.net")
+    assert !allowed_send(SendPolicy { mode: "owner", owners: "+12345" }, "12345@lid")
+    assert !allowed_send(SendPolicy { mode: "dry_run", owners: "12345@lid" }, "12345@lid")
+    assert allowed_send(SendPolicy { mode: "owner", owners: " 12345@lid " }, "12345@lid")
+    assert !allowed_send(SendPolicy { mode: "owner", recipients: "12345@lid" }, "12345@lid")
+    assert allowed_send(SendPolicy { mode: "allowlist", recipients: "12345@lid" }, "12345@lid")
+    assert !allowed_send(SendPolicy { mode: "unexpected" }, "12345@lid")
+}
